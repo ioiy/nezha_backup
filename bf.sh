@@ -2,50 +2,114 @@
 
 # ==========================================
 # 哪吒面板 V2 自动备份与管理脚本
-# (已优化：包含配置文件打包与迁移后自动重建 Cron)
+# v1.5.0: 修复假成功/恢复毁数据/误删/配置注入等 P0 问题
 # ==========================================
 
 # 强制本脚本运行环境为北京时间 (东八区)
 export TZ='Asia/Shanghai'
 
-CURRENT_VERSION="1.4.0"
-CONFIG_FILE="/root/.nezha_backup_config"
+CURRENT_VERSION="1.5.0"
+CONFIG_FILE="${NEZHA_BACKUP_CONFIG:-/root/.nezha_backup_config}"
+NEZHA_DIR="${NEZHA_DIR:-/opt/nezha}"
+BACKUP_LOCAL_DIR="${NEZHA_BACKUP_LOCAL_DIR:-/root}"
+LOCK_FILE="${NEZHA_BACKUP_LOCK:-/root/.nezha_backup.lock}"
+RCLONE_DIR="${NEZHA_RCLONE_DIR:-/root/.config/rclone}"
 UPDATE_URL="https://raw.githubusercontent.com/ioiy/nezha_backup/main/bf.sh"
+OPENSSL_ITER=600000
+WORK_DIR=""
+LOCK_HELD=0
+
+# 保存配置: 用 %q 转义, 密码含引号/$/反引号也不会破坏配置或被 source 执行
+save_config() {
+    local quiet="${1:-}"
+    local config_dir tmp_file
+    config_dir=$(dirname "$CONFIG_FILE")
+    mkdir -p "$config_dir" 2>/dev/null || return 1
+    tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
+    {
+        printf 'TG_TOKEN=%q\n' "${TG_TOKEN:-}"
+        printf 'TG_CHAT_ID=%q\n' "${TG_CHAT_ID:-}"
+        printf 'NOTIFY_MODE=%q\n' "${NOTIFY_MODE:-ALL}"
+        printf 'RETENTION_DAYS=%q\n' "${RETENTION_DAYS:-14}"
+        printf 'S3_BUCKET=%q\n' "${S3_BUCKET:-}"
+        printf 'CRON_RULE=%q\n' "${CRON_RULE:-0 3 * * *}"
+        printf 'ENCRYPT_PASS=%q\n' "${ENCRYPT_PASS:-}"
+        printf 'RETAIN_FIRST_DAY=%q\n' "${RETAIN_FIRST_DAY:-false}"
+        printf 'NEZHA_DIR=%q\n' "${NEZHA_DIR:-/opt/nezha}"
+    } > "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+    chmod 600 "$tmp_file" 2>/dev/null
+    mv -f "$tmp_file" "$CONFIG_FILE" || { rm -f "$tmp_file"; return 1; }
+    chmod 600 "$CONFIG_FILE" 2>/dev/null
+    if [ "$quiet" != "quiet" ]; then
+        echo -e "\n\033[32m[OK]\033[0m 配置已保存！"
+        sleep 1
+    fi
+}
 
 # 默认配置初始化
 init_config() {
+    TG_TOKEN=""; TG_CHAT_ID=""; NOTIFY_MODE="ALL"; RETENTION_DAYS="14"
+    S3_BUCKET=""; CRON_RULE="0 3 * * *"; ENCRYPT_PASS=""; RETAIN_FIRST_DAY="false"
     if [ ! -f "$CONFIG_FILE" ]; then
-        cat > "$CONFIG_FILE" << EOF
-TG_TOKEN=""
-TG_CHAT_ID=""
-NOTIFY_MODE="ALL" # ALL: 成功失败都通知, FAIL_ONLY: 只通知失败, NONE: 不通知
-RETENTION_DAYS="14"
-S3_BUCKET=""
-CRON_RULE="0 3 * * *"
-ENCRYPT_PASS=""
-RETAIN_FIRST_DAY="false"
-EOF
+        save_config quiet || return 1
     fi
+    # 配置文件由 save_config 以 %q 转义写入, 且权限为 600
+    # shellcheck disable=SC1090
     source "$CONFIG_FILE"
-    # 兼容旧版本配置文件
-    [ -z "$CRON_RULE" ] && CRON_RULE="0 3 * * *"
-    [ -z "$RETAIN_FIRST_DAY" ] && RETAIN_FIRST_DAY="false"
+    # 兼容旧版本配置文件, 缺项补默认值
+    : "${TG_TOKEN:=}" "${TG_CHAT_ID:=}" "${S3_BUCKET:=}" "${ENCRYPT_PASS:=}"
+    : "${NOTIFY_MODE:=ALL}" "${RETENTION_DAYS:=14}"
+    : "${CRON_RULE:=0 3 * * *}" "${RETAIN_FIRST_DAY:=false}"
+    : "${NEZHA_DIR:=/opt/nezha}"
+    chmod 600 "$CONFIG_FILE" 2>/dev/null
 }
 
-# 保存配置
-save_config() {
-    cat > "$CONFIG_FILE" << EOF
-TG_TOKEN="$TG_TOKEN"
-TG_CHAT_ID="$TG_CHAT_ID"
-NOTIFY_MODE="$NOTIFY_MODE"
-RETENTION_DAYS="$RETENTION_DAYS"
-S3_BUCKET="$S3_BUCKET"
-CRON_RULE="$CRON_RULE"
-ENCRYPT_PASS="$ENCRYPT_PASS"
-RETAIN_FIRST_DAY="$RETAIN_FIRST_DAY"
-EOF
-    echo -e "\n\033[32m[OK]\033[0m 配置已保存！"
-    sleep 1
+# 互斥锁: 防止手动备份、定时备份、恢复同时运行互相覆盖
+acquire_lock() {
+    if [ "$LOCK_HELD" = "1" ]; then return 0; fi
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE" || return 1
+        if ! flock -n 9; then
+            echo -e "\033[31m[错误]\033[0m 已有备份/恢复任务正在运行, 本次已跳过。"
+            exec 9>&-
+            return 1
+        fi
+    else
+        if ! mkdir "${LOCK_FILE}.d" 2>/dev/null; then
+            echo -e "\033[31m[错误]\033[0m 已有备份/恢复任务正在运行, 本次已跳过。"
+            return 1
+        fi
+    fi
+    LOCK_HELD=1
+    return 0
+}
+
+release_lock() {
+    if [ "$LOCK_HELD" != "1" ]; then return 0; fi
+    if command -v flock >/dev/null 2>&1; then
+        flock -u 9 2>/dev/null
+        exec 9>&- 2>/dev/null
+    else
+        rmdir "${LOCK_FILE}.d" 2>/dev/null
+    fi
+    LOCK_HELD=0
+}
+
+cleanup_work_dir() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    WORK_DIR=""
+}
+
+escape_html() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+# 保留天数必须是 >=1 的整数, 防止填 0 把刚上传的备份删掉
+valid_retention_days() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 3650 ]
 }
 
 # ----------------- 核心重试机制 -----------------
@@ -64,9 +128,12 @@ execute_with_retry() {
             return 0
         fi
         
+        if [ $attempt -ge $max_attempts ]; then
+            break
+        fi
         # 仅在非 cron 模式下打印重试警告到终端，避免 cron 产生多余邮件/日志
-        if [ "$run_mode" != "cron" ]; then
-            echo -e "\033[33m[警告]\033[0m 命令执行失败 (退出码: $exit_code)，将在 $interval 秒后进行第 $attempt/$max_attempts 次重试..."
+        if [ "${run_mode:-}" != "cron" ]; then
+            echo -e "\033[33m[警告]\033[0m 命令执行失败 (退出码: $exit_code)，将在 $interval 秒后进行第 $((attempt + 1))/$max_attempts 次重试..."
         fi
         sleep $interval
         attempt=$((attempt + 1))
@@ -74,142 +141,352 @@ execute_with_retry() {
     return $exit_code
 }
 
-# TG 通知发送函数
+# TG 通知发送函数: 消息做 URL 编码和 HTML 转义, 错误信息带 & 或 < 也不会丢通知
 send_tg() {
     local status=$1
     local message=$2
-    
-    if [ "$NOTIFY_MODE" == "NONE" ]; then return; fi
-    if [ "$NOTIFY_MODE" == "FAIL_ONLY" ] && [ "$status" == "SUCCESS" ]; then return; fi
-    if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then return; fi
 
-    local current_time=$(date "+%Y-%m-%d %H:%M:%S")
-    local text="🤖 <b>哪吒面板备份通知</b>%0A⏰ 北京时间: ${current_time}%0A"
-    
+    if [ "$NOTIFY_MODE" == "NONE" ]; then return 0; fi
+    if [ "$NOTIFY_MODE" == "FAIL_ONLY" ] && [ "$status" == "SUCCESS" ]; then return 0; fi
+    if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then return 0; fi
+
+    local current_time
+    current_time=$(date "+%Y-%m-%d %H:%M:%S")
+    local safe_message
+    safe_message=$(escape_html "$message")
+    local text="🤖 <b>哪吒面板备份通知</b>
+⏰ 北京时间: ${current_time}
+"
+
     if [ "$status" == "SUCCESS" ]; then
-        # 获取服务器状态
-        local disk_usage=$(df -h / | awk 'NR==2 {print $5}')
-        local mem_usage=$(free -m | awk 'NR==2{printf "%.2f%%", $3*100/$2 }')
-        
-        text="${text}✅ <b>状态: 备份成功</b>%0A📄 ${message}%0A%0A🖥 <b>服务器状态</b>%0A💾 根目录占用: ${disk_usage}%0A🧠 内存占用: ${mem_usage}"
+        local disk_usage mem_usage
+        disk_usage=$(df -Ph "$BACKUP_LOCAL_DIR" 2>/dev/null | awk 'NR==2 {print $5}')
+        mem_usage=$(free -m 2>/dev/null | awk 'NR==2 && $2>0 {printf "%.2f%%", $3*100/$2}')
+        text="${text}✅ <b>状态: 备份成功</b>
+📄 ${safe_message}
+
+🖥 <b>服务器状态</b>
+💾 磁盘占用: ${disk_usage:-未知}
+🧠 内存占用: ${mem_usage:-未知}"
     else
-        text="${text}❌ <b>状态: 备份失败</b>%0A⚠️ 原因: ${message}"
+        text="${text}❌ <b>状态: 备份失败</b>
+⚠️ 原因: ${safe_message}"
     fi
 
-    curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-        -d chat_id="${TG_CHAT_ID}" \
-        -d parse_mode="HTML" \
-        -d text="${text}" > /dev/null 2>&1
+    # Token 通过 curl 配置从 stdin 传入, 不出现在进程列表里; 设超时防止卡住定时任务
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" | \
+        curl -s --max-time 15 -K - \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=${text}" > /dev/null 2>&1
+    return 0
+}
+
+# 解密备份文件: 先按新迭代次数尝试, 失败再按旧版默认迭代次数尝试 (兼容旧备份)
+decrypt_archive() {
+    local in_file="$1" out_file="$2" pass="$3"
+    if openssl enc -d -aes-256-cbc -pbkdf2 -iter "$OPENSSL_ITER" -salt \
+            -pass fd:3 -in "$in_file" -out "$out_file" 3<<<"$pass" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$out_file"
+    openssl enc -d -aes-256-cbc -pbkdf2 -salt \
+        -pass fd:3 -in "$in_file" -out "$out_file" 3<<<"$pass" 2>/dev/null
+}
+
+# 验证 tar.gz 备份包: 能列出内容、包含脚本配置、数据库快照完整性为 ok
+# 参数: <tar.gz文件> <数据库在包内的相对路径, 无数据库时留空> <配置在包内的相对路径>
+verify_archive() {
+    local archive="$1" db_rel="$2" config_rel="$3"
+    local entries_file="${WORK_DIR}/entries.txt"
+    tar -tzf "$archive" > "$entries_file" 2>/dev/null || return 1
+    if [ -n "$config_rel" ]; then
+        grep -qx "$config_rel" "$entries_file" || return 1
+    fi
+    if [ -n "$db_rel" ]; then
+        grep -qx "$db_rel" "$entries_file" || return 1
+        tar -xzf "$archive" -O "$db_rel" > "${WORK_DIR}/verify.db" 2>/dev/null || return 1
+        local check
+        check=$(sqlite3 "${WORK_DIR}/verify.db" "PRAGMA integrity_check;" 2>&1)
+        [ "$check" = "ok" ] || return 1
+    fi
+    return 0
+}
+
+# 清理旧备份: 只删本脚本生成的 nezha_backup_* 文件, 结果如实返回
+# GFS 开启时保留每个月第一份成功备份 (不依赖 1 号当天开机)
+cleanup_old_backups() {
+    local remote="nezha_s3:${S3_BUCKET}/nezha_backups/"
+    local file_list
+    if ! file_list=$(execute_with_retry 3 10 rclone lsf "$remote" --files-only --s3-no-check-bucket 2>/dev/null); then
+        return 1
+    fi
+
+    local today_epoch
+    today_epoch=$(date -d "$(date +%F)" +%s 2>/dev/null)
+    if [ -z "$today_epoch" ]; then
+        # 系统 date 不支持 -d 时的兜底: 仍只匹配本脚本的文件名
+        local -a delete_args=(--include 'nezha_backup_*.tar.gz' --include 'nezha_backup_*.tar.gz.enc'
+            --min-age "${RETENTION_DAYS}d" --s3-no-check-bucket)
+        if [ "$RETAIN_FIRST_DAY" = "true" ]; then
+            delete_args+=(--exclude '*_*-01_*.*')
+        fi
+        execute_with_retry 3 10 rclone delete "$remote" "${delete_args[@]}" > /dev/null 2>&1
+        return $?
+    fi
+
+    local -a files=()
+    local f
+    while IFS= read -r f; do
+        [ -n "$f" ] && files+=("$f")
+    done <<EOF
+$(printf '%s\n' "$file_list" | sort)
+EOF
+
+    # 第一遍: 找出每个月第一份备份
+    local -A monthly_keep=()
+    local re='^nezha_backup_([0-9]{4})-([0-9]{2})-([0-9]{2})_([0-9]{4})([0-9]{2})?\.tar\.gz(\.enc)?$'
+    if [ "$RETAIN_FIRST_DAY" = "true" ]; then
+        for f in "${files[@]}"; do
+            if [[ "$f" =~ $re ]]; then
+                local month_key="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+                if [ -z "${monthly_keep[$month_key]:-}" ]; then
+                    monthly_keep["$month_key"]="$f"
+                fi
+            fi
+        done
+    fi
+
+    # 第二遍: 删除超过保留天数且不是月度保留份的文件
+    local fail_count=0
+    for f in "${files[@]}"; do
+        if [[ ! "$f" =~ $re ]]; then
+            continue
+        fi
+        local file_date="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+        local month_key="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+        if [ "$RETAIN_FIRST_DAY" = "true" ] && [ "${monthly_keep[$month_key]:-}" = "$f" ]; then
+            continue
+        fi
+        local file_epoch
+        file_epoch=$(date -d "$file_date" +%s 2>/dev/null)
+        [ -z "$file_epoch" ] && continue
+        local age_days=$(( (today_epoch - file_epoch) / 86400 ))
+        if [ "$age_days" -gt "$RETENTION_DAYS" ]; then
+            if ! execute_with_retry 3 5 rclone deletefile "${remote}${f}" --s3-no-check-bucket > /dev/null 2>&1; then
+                fail_count=$((fail_count + 1))
+            fi
+        fi
+    done
+    [ "$fail_count" -eq 0 ]
 }
 
 # 核心备份逻辑 (Cron 调用的部分)
-run_backup() {
+_run_backup_impl() {
     local run_mode="$1"
-    source "$CONFIG_FILE"
-    
+    init_config || return 1
+
     if [ -z "$S3_BUCKET" ]; then
         send_tg "FAIL" "未配置 S3 存储桶名称，请进入控制面板配置。"
-        exit 1
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 未配置 S3 存储桶名称。"
+        return 1
+    fi
+    if ! valid_retention_days "$RETENTION_DAYS"; then
+        send_tg "FAIL" "保留天数配置无效 (${RETENTION_DAYS})，应为 1 到 3650 的整数，已终止备份以防误删。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 保留天数配置无效: ${RETENTION_DAYS}"
+        return 1
+    fi
+    if [ ! -d "$NEZHA_DIR" ]; then
+        send_tg "FAIL" "哪吒目录不存在: ${NEZHA_DIR}，已终止备份。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 哪吒目录不存在: ${NEZHA_DIR}"
+        return 1
+    fi
+    if ! command -v rclone >/dev/null 2>&1; then
+        send_tg "FAIL" "未安装 rclone，无法上传备份。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 未安装 rclone。"
+        return 1
     fi
 
-    # 如果是 Cron 定时后台运行，启用极致静默低优先级模式
-    if [ "$run_mode" == "cron" ]; then
-        # 降低当前脚本及子进程的 CPU 调度优先级
+    # Cron 定时后台运行: 极致静默低优先级模式
+    if [ "$run_mode" = "cron" ]; then
         renice -n 19 -p $$ >/dev/null 2>&1
-        # 降低磁盘 IO 优先级
         if command -v ionice >/dev/null 2>&1; then
             ionice -c 2 -n 7 -p $$ >/dev/null 2>&1
         fi
     fi
 
-    # --- 预检机制: 磁盘空间 ---
-    if [ "$run_mode" != "cron" ]; then echo "正在进行磁盘空间预检..."; fi
-    local NEZHA_SIZE_KB=$(du -sk /opt/nezha 2>/dev/null | awk '{print $1}')
-    local AVAIL_SPACE_KB=$(df -k / | awk 'NR==2 {print $4}')
-    local REQ_SPACE_KB=$((NEZHA_SIZE_KB + 102400)) # 加上 100MB 缓冲
-    
-    if [ -n "$AVAIL_SPACE_KB" ] && [ -n "$NEZHA_SIZE_KB" ] && [ "$AVAIL_SPACE_KB" -lt "$REQ_SPACE_KB" ]; then
-        send_tg "FAIL" "服务器磁盘空间严重不足！打包需要约 $((REQ_SPACE_KB/1024))MB，当前仅剩 $((AVAIL_SPACE_KB/1024))MB。为防止宕机，已终止备份。"
-        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 磁盘可用空间不足以完成打包！"
-        exit 1
-    fi
+    mkdir -p "$BACKUP_LOCAL_DIR" 2>/dev/null
+    WORK_DIR=$(mktemp -d "${BACKUP_LOCAL_DIR}/.nezha_backup_tmp.XXXXXX") || return 1
+    chmod 700 "$WORK_DIR" 2>/dev/null
 
-    # --- 预检机制: 数据库完整性 ---
-    local DB_PATH="/opt/nezha/dashboard/data/sqlite.db"
-    if [ -f "$DB_PATH" ]; then
-        if command -v sqlite3 >/dev/null 2>&1; then
-            if [ "$run_mode" != "cron" ]; then echo "正在进行数据库完整性校验..."; fi
-            local DB_CHECK=$(sqlite3 "$DB_PATH" "PRAGMA integrity_check;" 2>&1)
-            if [[ "$DB_CHECK" != *"ok"* ]]; then
-                send_tg "FAIL" "数据库完整性预检失败！数据可能已损坏，已终止备份以防覆盖云端正常存档。诊断信息: $DB_CHECK"
-                [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库完整性校验未通过: $DB_CHECK"
-                exit 1
-            fi
+    local db_path="${NEZHA_DIR}/dashboard/data/sqlite.db"
+    local db_rel="${NEZHA_DIR#/}/dashboard/data/sqlite.db"
+    local config_rel="${CONFIG_FILE#/}"
+    local has_db=0
+    [ -f "$db_path" ] && has_db=1
+
+    # --- 预检: 磁盘空间 (按备份文件实际落盘的目录计算) ---
+    [ "$run_mode" != "cron" ] && echo "正在进行磁盘空间预检..."
+    local nezha_size_kb avail_kb db_size_kb=0
+    nezha_size_kb=$(du -sk "$NEZHA_DIR" 2>/dev/null | awk '{print $1}')
+    avail_kb=$(df -Pk "$BACKUP_LOCAL_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ "$has_db" = "1" ]; then
+        db_size_kb=$(du -sk "$db_path" 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -n "$avail_kb" ] && [ -n "$nezha_size_kb" ]; then
+        local req_kb=$((nezha_size_kb + ${db_size_kb:-0} + 102400))
+        if [ "$avail_kb" -lt "$req_kb" ]; then
+            send_tg "FAIL" "服务器磁盘空间严重不足！打包需要约 $((req_kb/1024))MB，当前仅剩 $((avail_kb/1024))MB。为防止宕机，已终止备份。"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 磁盘可用空间不足以完成打包！"
+            return 1
         fi
     fi
 
-    # 修改日期格式以便于过滤每月1号 (北京时间)
-    DATE_STR=$(date +%Y-%m-%d_%H%M)
-    
-    # 1. 打包数据与加密 (此处将备份脚本的配置文件 $CONFIG_FILE 一并打包进去)
+    # --- 数据库一致性快照: 用 SQLite 在线备份, 不直接复制运行中的库文件 ---
+    if [ "$has_db" = "1" ]; then
+        if ! command -v sqlite3 >/dev/null 2>&1; then
+            send_tg "FAIL" "未安装 sqlite3，无法生成数据库一致性快照，已终止备份。请先安装 sqlite3。"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 未安装 sqlite3，无法生成一致性快照，已终止备份。"
+            return 1
+        fi
+        [ "$run_mode" != "cron" ] && echo "正在生成数据库一致性快照并校验..."
+        if ! sqlite3 "$db_path" ".backup '${WORK_DIR}/sqlite.db'" 2>"${WORK_DIR}/sqlite.log"; then
+            send_tg "FAIL" "数据库快照生成失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/sqlite.log" 2>/dev/null)"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库快照生成失败。"
+            return 1
+        fi
+        local db_check
+        db_check=$(sqlite3 "${WORK_DIR}/sqlite.db" "PRAGMA integrity_check;" 2>&1)
+        if [ "$db_check" != "ok" ]; then
+            send_tg "FAIL" "数据库完整性预检失败！数据可能已损坏，已终止备份以防覆盖云端正常存档。诊断信息: $db_check"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库完整性校验未通过: $db_check"
+            return 1
+        fi
+    fi
+
+    # --- 打包: 排除运行中的库文件/WAL, 放入一致性快照; pipefail 防止 tar 失败被吞 ---
+    local date_str
+    date_str=$(date +%Y-%m-%d_%H%M%S)
+    local backup_file
+    local -a tar_args=(
+        --exclude="$db_rel"
+        --exclude="${db_rel}-wal"
+        --exclude="${db_rel}-shm"
+        --exclude="${db_rel}-journal"
+        -C / "${NEZHA_DIR#/}" "$config_rel"
+    )
+    if [ "$has_db" = "1" ]; then
+        tar_args+=(-C "$WORK_DIR" --transform "s|^sqlite\\.db$|${db_rel}|" sqlite.db)
+    fi
+
     if [ -n "$ENCRYPT_PASS" ]; then
-        BACKUP_FILE="/root/nezha_backup_${DATE_STR}.tar.gz.enc"
-        [ "$run_mode" != "cron" ] && echo "开始打包并加密 /opt/nezha 目录与脚本配置..."
-        tar -czf - /opt/nezha "$CONFIG_FILE" 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -k "$ENCRYPT_PASS" > "$BACKUP_FILE"
-        if [ $? -ne 0 ]; then
-            send_tg "FAIL" "打包并加密失败，请检查磁盘空间或 openssl 依赖。"
-            exit 1
+        backup_file="${BACKUP_LOCAL_DIR}/nezha_backup_${date_str}.tar.gz.enc"
+        [ "$run_mode" != "cron" ] && echo "开始打包并加密 ${NEZHA_DIR} 目录与脚本配置..."
+        if ! ( set -o pipefail
+               tar -czf - "${tar_args[@]}" 2>"${WORK_DIR}/tar.log" | \
+                   openssl enc -aes-256-cbc -pbkdf2 -iter "$OPENSSL_ITER" -salt \
+                       -pass fd:3 3<<<"$ENCRYPT_PASS" > "$backup_file" ); then
+            send_tg "FAIL" "打包并加密失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/tar.log" 2>/dev/null)"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 打包并加密失败。"
+            rm -f "$backup_file"
+            return 1
         fi
     else
-        BACKUP_FILE="/root/nezha_backup_${DATE_STR}.tar.gz"
-        [ "$run_mode" != "cron" ] && echo "开始打包 /opt/nezha 目录与脚本配置..."
-        tar -czf "$BACKUP_FILE" /opt/nezha "$CONFIG_FILE" > /dev/null 2>&1
-        if [ $? -ne 0 ]; then
-            send_tg "FAIL" "打包目录失败，请检查磁盘空间或权限。"
-            exit 1
+        backup_file="${BACKUP_LOCAL_DIR}/nezha_backup_${date_str}.tar.gz"
+        [ "$run_mode" != "cron" ] && echo "开始打包 ${NEZHA_DIR} 目录与脚本配置..."
+        if ! tar -czf "$backup_file" "${tar_args[@]}" 2>"${WORK_DIR}/tar.log"; then
+            send_tg "FAIL" "打包目录失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/tar.log" 2>/dev/null)"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 打包目录失败。"
+            rm -f "$backup_file"
+            return 1
         fi
     fi
-    
-    FILE_SIZE=$(du -sh "$BACKUP_FILE" | awk '{print $1}')
+    chmod 600 "$backup_file" 2>/dev/null
 
-    # 2. 上传到 S3 (引入重试机制)
+    # --- 上传前验证成品: 解密、列包、校验包内数据库 ---
+    [ "$run_mode" != "cron" ] && echo "正在验证备份文件完整性..."
+    local verify_target="$backup_file"
+    if [ -n "$ENCRYPT_PASS" ]; then
+        verify_target="${WORK_DIR}/verify.tar.gz"
+        if ! decrypt_archive "$backup_file" "$verify_target" "$ENCRYPT_PASS"; then
+            send_tg "FAIL" "备份文件生成后解密验证失败，已终止上传，云端旧备份未受影响。"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 备份文件解密验证失败。"
+            rm -f "$backup_file"
+            return 1
+        fi
+    fi
+    local verify_db_rel=""
+    [ "$has_db" = "1" ] && verify_db_rel="$db_rel"
+    if ! verify_archive "$verify_target" "$verify_db_rel" "$config_rel"; then
+        send_tg "FAIL" "备份文件完整性验证失败，已终止上传，云端旧备份未受影响。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 备份文件完整性验证失败。"
+        rm -f "$backup_file"
+        return 1
+    fi
+
+    local file_size
+    file_size=$(du -sh "$backup_file" | awk '{print $1}')
+
+    # --- 上传到 S3 并核对云端文件大小 ---
     [ "$run_mode" != "cron" ] && echo "开始上传至 S3 (启用重试机制)..."
-    local RCLONE_OPTS="--transfers 1 --buffer-size 0 --use-mmap --s3-no-check-bucket"
+    local -a rclone_opts=(--transfers 1 --buffer-size 0 --use-mmap --s3-no-check-bucket)
     if [ "$run_mode" != "cron" ] && [ -t 0 ]; then
-        RCLONE_OPTS="$RCLONE_OPTS -P" # 只有手动运行才显示上传进度
+        rclone_opts+=(-P)
     fi
-    
-    # 执行上传：最多重试 3 次，每次间隔 10 秒
-    execute_with_retry 3 10 rclone copy "$BACKUP_FILE" "nezha_s3:${S3_BUCKET}/nezha_backups/" $RCLONE_OPTS
-    if [ $? -ne 0 ]; then
-        send_tg "FAIL" "经过 3 次重试，上传到 S3 依然失败，请检查 Rclone 配置和网络连通性。"
-        rm -f "$BACKUP_FILE"
-        exit 1
+    if ! execute_with_retry 3 10 rclone copy "$backup_file" "nezha_s3:${S3_BUCKET}/nezha_backups/" "${rclone_opts[@]}"; then
+        send_tg "FAIL" "经过 3 次重试，上传到 S3 依然失败。本地备份文件保留在 ${backup_file}，请检查 Rclone 配置和网络。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 上传失败，本地文件保留在 ${backup_file}"
+        return 1
+    fi
+    local local_size remote_size
+    local_size=$(stat -c %s "$backup_file" 2>/dev/null || wc -c < "$backup_file")
+    remote_size=$(rclone lsl "nezha_s3:${S3_BUCKET}/nezha_backups/$(basename "$backup_file")" \
+        --s3-no-check-bucket 2>/dev/null | awk 'NR==1 {print $1}')
+    if [ -z "$remote_size" ] || [ "$remote_size" != "$local_size" ]; then
+        send_tg "FAIL" "上传后核对失败：本地 ${local_size} 字节，云端 ${remote_size:-未知} 字节。本地文件保留在 ${backup_file}，旧备份未清理。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 上传后大小核对失败，旧备份未清理。"
+        return 1
     fi
 
-    # 3. 清理旧备份 (引入重试机制)
+    # --- 清理旧备份: 新备份验证通过后才清理, 结果如实汇报 ---
     [ "$run_mode" != "cron" ] && echo "清理 ${RETENTION_DAYS} 天前的旧备份..."
-    local DELETE_OPTS="--min-age ${RETENTION_DAYS}d --s3-no-check-bucket"
-    if [ "$RETAIN_FIRST_DAY" == "true" ]; then
-        # 排除包含 -01_ 的文件，实现每月1号长效保留
-        DELETE_OPTS="$DELETE_OPTS --exclude *_*-01_*.*"
+    local cleanup_ok=1
+    if ! cleanup_old_backups; then
+        cleanup_ok=0
     fi
-    # 清理操作最多重试 3 次
-    execute_with_retry 3 10 rclone delete "nezha_s3:${S3_BUCKET}/nezha_backups/" $DELETE_OPTS > /dev/null 2>&1
 
-    # 4. 扫尾与通知
-    rm -f "$BACKUP_FILE"
-    local notify_msg="数据与脚本配置已成功打包上传！%0A📦 文件大小: ${FILE_SIZE}%0A🧹 已清理 ${RETENTION_DAYS} 天前的旧文件。"
-    [ "$RETAIN_FIRST_DAY" == "true" ] && notify_msg="${notify_msg}%0A🛡️ 已过滤每月1号的长效备份。"
-    [ -n "$ENCRYPT_PASS" ] && notify_msg="${notify_msg}%0A🔒 数据已进行 AES-256 强加密。"
-    
+    rm -f "$backup_file"
+    if [ "$cleanup_ok" != "1" ]; then
+        send_tg "FAIL" "新备份已成功上传并验证，但清理旧备份时有文件删除失败，请检查 S3 删除权限。"
+        [ "$run_mode" != "cron" ] && echo -e "\033[33m[警告]\033[0m 备份成功，但旧备份清理有失败项。"
+        return 1
+    fi
+
+    local notify_msg="数据与脚本配置已成功打包、验证并上传！
+📦 文件大小: ${file_size}
+🧹 已清理 ${RETENTION_DAYS} 天前的旧文件。"
+    [ "$RETAIN_FIRST_DAY" = "true" ] && notify_msg="${notify_msg}
+🛡️ 已保留每月第一份长效备份。"
+    [ -n "$ENCRYPT_PASS" ] && notify_msg="${notify_msg}
+🔒 数据已进行 AES-256 强加密。"
     send_tg "SUCCESS" "$notify_msg"
-    
-    # 手动运行结束提示
+
     if [ "$run_mode" != "cron" ] && [ -t 0 ]; then
         echo -e "\n\033[32m[OK]\033[0m 备份流程执行完毕！"
         read -n 1 -s -r -p "按任意键返回主菜单..."
     fi
+    return 0
+}
+
+run_backup() {
+    acquire_lock || return 1
+    trap 'cleanup_work_dir; release_lock' EXIT
+    _run_backup_impl "$1"
+    local rc=$?
+    cleanup_work_dir
+    trap - EXIT
+    release_lock
+    return $rc
 }
 
 # ----------------- UI 交互部分 -----------------
@@ -219,37 +496,81 @@ setup_s3() {
     echo "=========================================="
     echo "          配置 S3 存储桶 (Rclone)         "
     echo "=========================================="
-    
+
     if ! command -v rclone &> /dev/null; then
         echo "检测到未安装 Rclone，正在自动安装..."
         curl -s https://rclone.org/install.sh | sudo bash
+        if ! command -v rclone &> /dev/null; then
+            echo -e "\033[31m[错误]\033[0m Rclone 安装失败，请手动安装后重试。"
+            sleep 2
+            return 1
+        fi
     fi
 
     echo ""
-    read -p "请输入 Endpoint (例如: https://ny-1s.enzonix.com): " s3_endpoint
-    read -p "请输入 地区 (例如 us-east-1，直接回车默认为 us-east-1): " s3_region
-    s3_region=${s3_region:-us-east-1} # 默认值设置
-    read -p "请输入 访问密钥 Id: " s3_ak
-    read -p "请输入 安全访问密钥: " s3_sk
-    read -p "请输入 存储桶 (Bucket) 名称: " S3_BUCKET
+    local s3_endpoint s3_region s3_ak s3_sk input_bucket
+    read -r -p "请输入 Endpoint (例如: https://ny-1s.enzonix.com): " s3_endpoint
+    read -r -p "请输入 地区 (例如 us-east-1，直接回车默认为 us-east-1): " s3_region
+    s3_region=${s3_region:-us-east-1}
+    read -r -s -p "请输入 访问密钥 Id (输入不回显): " s3_ak; echo ""
+    read -r -s -p "请输入 安全访问密钥 (输入不回显): " s3_sk; echo ""
+    read -r -p "请输入 存储桶 (Bucket) 名称: " input_bucket
 
-    # 写入 rclone 配置文件
-    mkdir -p /root/.config/rclone
-    cat > /root/.config/rclone/rclone.conf << EOF
-[nezha_s3]
-type = s3
-provider = Other
-env_auth = false
-access_key_id = ${s3_ak}
-secret_access_key = ${s3_sk}
-endpoint = ${s3_endpoint}
-region = ${s3_region}
-force_path_style = true
-no_check_bucket = true
-EOF
+    if [ -z "$s3_endpoint" ] || [ -z "$s3_ak" ] || [ -z "$s3_sk" ] || [ -z "$input_bucket" ]; then
+        echo -e "\033[31m[错误]\033[0m Endpoint、密钥和存储桶都不能为空，未做任何修改。"
+        sleep 2
+        return 1
+    fi
+    case "$s3_endpoint" in
+        https://*) ;;
+        http://*)
+            echo -e "\033[33m[警告]\033[0m Endpoint 是 http 明文连接，密钥和数据可能被窃听，建议改用 https。"
+            ;;
+        *)
+            echo -e "\033[31m[错误]\033[0m Endpoint 必须以 https:// 或 http:// 开头，未做任何修改。"
+            sleep 2
+            return 1
+            ;;
+    esac
+    if [[ "$input_bucket" =~ [[:space:]/] ]] || [[ "$s3_endpoint" =~ [[:space:]] ]]; then
+        echo -e "\033[31m[错误]\033[0m 存储桶名称或 Endpoint 含有空格/斜杠等非法字符，未做任何修改。"
+        sleep 2
+        return 1
+    fi
+    S3_BUCKET="$input_bucket"
+
+    # 只替换 [nezha_s3] 这一节, 保留用户原有的其他 rclone 配置
+    local rclone_dir="$RCLONE_DIR"
+    local rclone_conf="${rclone_dir}/rclone.conf"
+    mkdir -p "$rclone_dir" || return 1
+    chmod 700 "$rclone_dir" 2>/dev/null
+    local tmp_conf
+    tmp_conf=$(mktemp "${rclone_conf}.tmp.XXXXXX") || return 1
+    if [ -f "$rclone_conf" ]; then
+        awk '
+            /^\[nezha_s3\][[:space:]]*$/ { skip=1; next }
+            /^\[.*\][[:space:]]*$/ { skip=0 }
+            !skip { print }
+        ' "$rclone_conf" > "$tmp_conf"
+    fi
+    {
+        echo "[nezha_s3]"
+        echo "type = s3"
+        echo "provider = Other"
+        echo "env_auth = false"
+        echo "access_key_id = ${s3_ak}"
+        echo "secret_access_key = ${s3_sk}"
+        echo "endpoint = ${s3_endpoint}"
+        echo "region = ${s3_region}"
+        echo "force_path_style = true"
+        echo "no_check_bucket = true"
+    } >> "$tmp_conf"
+    chmod 600 "$tmp_conf" 2>/dev/null
+    mv -f "$tmp_conf" "$rclone_conf" || { rm -f "$tmp_conf"; return 1; }
+    chmod 600 "$rclone_conf" 2>/dev/null
 
     save_config
-    echo -e "\n\033[32m[OK]\033[0m Rclone 和 S3 配置已生成！名称为 [nezha_s3]"
+    echo -e "\n\033[32m[OK]\033[0m Rclone 和 S3 配置已生成！名称为 [nezha_s3] (原有其他配置已保留)"
     sleep 2
     quick_check_s3
 }
@@ -260,7 +581,7 @@ quick_check_s3() {
         S3_CONN_STATUS="\033[31m[未配置]\033[0m"
     else
         # 检测连接也使用重试，避免偶尔的网络抖动造成误判
-        if execute_with_retry 2 3 rclone lsf "nezha_s3:${S3_BUCKET}" --s3-no-check-bucket --contimeout 5s --retries 1 > /dev/null 2>&1; then
+        if execute_with_retry 2 3 rclone lsf "nezha_s3:${S3_BUCKET}" --s3-no-check-bucket --contimeout 5s --timeout 10s --retries 1 > /dev/null 2>&1; then
             S3_CONN_STATUS="\033[32m[✅ 正常]\033[0m"
         else
             S3_CONN_STATUS="\033[31m[❌ 异常]\033[0m"
@@ -289,7 +610,7 @@ manage_backups() {
         echo -e "正在获取云端备份数据，请稍候...\n"
         
         # 将文件列表抓取到 Bash 数组中，按时间倒序
-        FILES=($(rclone lsf "nezha_s3:${S3_BUCKET}/nezha_backups/" --s3-no-check-bucket | grep -E '\.tar\.gz$|\.enc$' | sort -r))
+        mapfile -t FILES < <(rclone lsf "nezha_s3:${S3_BUCKET}/nezha_backups/" --files-only --s3-no-check-bucket 2>/dev/null | grep -E '\.tar\.gz$|\.enc$' | sort -r)
         
         if [ ${#FILES[@]} -eq 0 ]; then
             echo -e "\033[33m[提示]\033[0m 当前存储桶中还没有任何备份文件。"
@@ -350,8 +671,8 @@ setup_tg() {
     echo "=========================================="
     echo "          配置 Telegram Bot 通知          "
     echo "=========================================="
-    read -p "请输入 TG Bot Token (留空不修改): " input_token
-    read -p "请输入 接收通知的 Chat ID (留空不修改): " input_chat_id
+    read -r -s -p "请输入 TG Bot Token (输入不回显, 留空不修改): " input_token; echo ""
+    read -r -p "请输入 接收通知的 Chat ID (留空不修改): " input_chat_id
     
     [ -n "$input_token" ] && TG_TOKEN="$input_token"
     [ -n "$input_chat_id" ] && TG_CHAT_ID="$input_chat_id"
@@ -379,10 +700,10 @@ setup_retention() {
     echo "当前保留天数: ${RETENTION_DAYS} 天"
     read -p "请输入你想保留的天数 (纯数字，例如 14): " input_days
     
-    if [[ "$input_days" =~ ^[0-9]+$ ]]; then
+    if valid_retention_days "$input_days"; then
         RETENTION_DAYS="$input_days"
     else
-        echo -e "\033[31m[错误]\033[0m 请输入有效的数字！"
+        echo -e "\033[31m[错误]\033[0m 请输入 1 到 3650 之间的整数天数！(填 0 会把刚上传的备份也删掉)"
         sleep 2
         return
     fi
@@ -458,16 +779,43 @@ setup_encryption() {
     echo "=========================================="
     echo -e "启用加密后，您的数据在 S3 中将以密文形式存放，极大地提升安全性。"
     echo -e "当前状态: $( [ -n "$ENCRYPT_PASS" ] && echo -e "\033[32m已开启\033[0m" || echo -e "\033[31m未开启\033[0m" )\n"
-    
-    read -p "请输入备份加密密码 (留空则关闭加密): " input_pass
+
+    local input_pass confirm_pass
+    read -r -s -p "请输入备份加密密码 (输入不回显, 留空则关闭加密): " input_pass; echo ""
+
+    if [ -z "$input_pass" ]; then
+        if [ -n "$ENCRYPT_PASS" ]; then
+            local confirm_disable
+            read -r -p "⚠️ 确定要关闭加密吗？之后上传的备份将是明文，包含面板全部密钥。[y/N]: " confirm_disable
+            if [[ ! "$confirm_disable" =~ ^[Yy]$ ]]; then
+                echo "已取消，加密保持开启。"
+                sleep 2
+                return 0
+            fi
+        fi
+        ENCRYPT_PASS=""
+        save_config
+        echo -e "\033[33m[OK]\033[0m 备份加密已关闭。"
+        sleep 2
+        return 0
+    fi
+
+    if [ ${#input_pass} -lt 8 ]; then
+        echo -e "\033[31m[错误]\033[0m 密码至少 8 位，未做任何修改。建议 12 位以上并存入密码管理器。"
+        sleep 2
+        return 1
+    fi
+    read -r -s -p "请再次输入密码确认: " confirm_pass; echo ""
+    if [ "$input_pass" != "$confirm_pass" ]; then
+        echo -e "\033[31m[错误]\033[0m 两次输入不一致，未做任何修改。"
+        sleep 2
+        return 1
+    fi
+
     ENCRYPT_PASS="$input_pass"
     save_config
-    
-    if [ -n "$ENCRYPT_PASS" ]; then
-        echo -e "\033[32m[OK]\033[0m 备份加密已开启！请务必牢记您的密码。"
-    else
-        echo -e "\033[33m[OK]\033[0m 备份加密已关闭。"
-    fi
+    echo -e "\033[32m[OK]\033[0m 备份加密已开启！请务必牢记您的密码，忘记后备份无法恢复。"
+    echo -e "提示: 修改密码只影响之后的新备份，旧备份仍需旧密码恢复。"
     sleep 2
 }
 
@@ -490,8 +838,8 @@ uninstall_script() {
         rm -f "$CONFIG_FILE"
         
         echo "3. 正在清理本地可能残留的临时打包文件..."
-        rm -f /root/nezha_backup_*.tar.gz*
-        rm -f /tmp/nezha_backup_*.tar.gz*
+        rm -f "${BACKUP_LOCAL_DIR}"/nezha_backup_*.tar.gz*
+        rm -rf "${BACKUP_LOCAL_DIR}"/.nezha_backup_tmp.* "${BACKUP_LOCAL_DIR}"/.nezha_restore_tmp.*
         
         echo "4. Rclone 配置处理提示..."
         echo "   (为避免误删您的其他网盘配置，请后续需要时输入 rclone config 手动删除 nezha_s3 节点)"
@@ -557,91 +905,340 @@ update_script() {
     fi
 }
 
-# 从 S3 恢复指定或最新备份 (并包含配置重载逻辑)
-restore_backup() {
+# ----------------- 部署方式识别 (Docker / systemd / OpenRC) -----------------
+DEPLOY_TYPE="none"
+COMPOSE_FILE=""
+COMPOSE_SERVICE="dashboard"
+
+compose_cmd() {
+    if docker compose version >/dev/null 2>&1; then
+        docker compose -f "$COMPOSE_FILE" "$@"
+    else
+        docker-compose -f "$COMPOSE_FILE" "$@"
+    fi
+}
+
+detect_deployment() {
+    DEPLOY_TYPE="none"; COMPOSE_FILE=""; COMPOSE_SERVICE="dashboard"
+    local f
+    for f in "${NEZHA_DIR}/dashboard/docker-compose.yaml" \
+             "${NEZHA_DIR}/dashboard/docker-compose.yml" \
+             "${NEZHA_DIR}/docker-compose.yaml" \
+             "${NEZHA_DIR}/docker-compose.yml"; do
+        if [ -f "$f" ] && command -v docker >/dev/null 2>&1; then
+            DEPLOY_TYPE="docker"
+            COMPOSE_FILE="$f"
+            local services
+            services=$(compose_cmd config --services 2>/dev/null)
+            if [ -n "$services" ] && ! printf '%s\n' "$services" | grep -qx "dashboard"; then
+                COMPOSE_SERVICE=$(printf '%s\n' "$services" | head -n 1)
+            fi
+            return 0
+        fi
+    done
+    if command -v systemctl >/dev/null 2>&1 && \
+       systemctl cat nezha-dashboard.service >/dev/null 2>&1; then
+        DEPLOY_TYPE="systemd"
+        return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/nezha-dashboard ]; then
+        DEPLOY_TYPE="openrc"
+        return 0
+    fi
+    return 0
+}
+
+stop_panel() {
+    case "$DEPLOY_TYPE" in
+        docker)  compose_cmd stop "$COMPOSE_SERVICE" ;;
+        systemd) systemctl stop nezha-dashboard ;;
+        openrc)  rc-service nezha-dashboard stop ;;
+        *)       return 0 ;;
+    esac
+}
+
+start_panel() {
+    case "$DEPLOY_TYPE" in
+        docker)  compose_cmd up -d "$COMPOSE_SERVICE" ;;
+        systemd) systemctl start nezha-dashboard ;;
+        openrc)  rc-service nezha-dashboard start ;;
+        *)       return 0 ;;
+    esac
+}
+
+panel_healthy() {
+    case "$DEPLOY_TYPE" in
+        docker)
+            local cid
+            cid=$(compose_cmd ps -q "$COMPOSE_SERVICE" 2>/dev/null | head -n 1)
+            [ -n "$cid" ] && [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null)" = "true" ]
+            ;;
+        systemd) systemctl is-active --quiet nezha-dashboard ;;
+        openrc)  rc-service nezha-dashboard status >/dev/null 2>&1 ;;
+        *)       return 0 ;;
+    esac
+}
+
+wait_panel_healthy() {
+    local i
+    for i in $(seq 1 15); do
+        if panel_healthy; then return 0; fi
+        sleep 1
+    done
+    panel_healthy
+}
+
+# 校验备份包条目: 只允许哪吒目录和脚本配置, 拒绝绝对路径/目录穿越/链接/设备文件
+validate_archive_entries() {
+    local archive="$1" nezha_rel="$2" config_rel="$3"
+    local entries_file="${WORK_DIR}/restore_entries.txt"
+    tar -tzf "$archive" > "$entries_file" 2>/dev/null || return 1
+    local entry
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        case "$entry" in
+            /*|../*|*/../*|*/..)
+                echo -e "\033[31m[错误]\033[0m 备份包含有非法路径: ${entry}"
+                return 1
+                ;;
+        esac
+        case "$entry" in
+            "$nezha_rel"|"$nezha_rel"/*|"$config_rel") ;;
+            *)
+                echo -e "\033[31m[错误]\033[0m 备份包含有预期外路径: ${entry}"
+                echo "若备份时的哪吒目录与现在不同，请先把配置中的 NEZHA_DIR 改回备份时的路径再恢复。"
+                return 1
+                ;;
+        esac
+    done < "$entries_file"
+    # 条目类型只允许普通文件和目录, 拒绝符号链接/硬链接/设备/FIFO
+    local bad_types
+    bad_types=$(tar -tvzf "$archive" 2>/dev/null | awk '{print substr($1,1,1)}' | grep -vE '^[-d]$' | head -n 1)
+    if [ -n "$bad_types" ]; then
+        echo -e "\033[31m[错误]\033[0m 备份包含有链接或特殊文件条目，已拒绝恢复。"
+        return 1
+    fi
+    return 0
+}
+
+# 从 S3 恢复指定或最新备份: 先在暂存区验证, 再停服务换目录, 失败自动回滚
+_restore_impl() {
     local target_file="$1"
+    init_config || return 1
     clear
     echo "=========================================="
     echo "          从 S3 恢复备份数据              "
     echo "=========================================="
     if [ -z "$S3_BUCKET" ]; then
         echo -e "\033[31m[错误]\033[0m 尚未配置 S3 存储桶，请先配置！"
-        sleep 2; return
+        sleep 2; return 1
     fi
 
     if [ -z "$target_file" ]; then
         echo "正在连接 S3 获取最新的备份列表..."
-        target_file=$(execute_with_retry 3 5 rclone lsf "nezha_s3:${S3_BUCKET}/nezha_backups/" --s3-no-check-bucket | grep -E '\.tar\.gz$|\.enc$' | sort -r | head -n 1)
-        
+        local file_list
+        if ! file_list=$(execute_with_retry 3 5 rclone lsf "nezha_s3:${S3_BUCKET}/nezha_backups/" \
+                --files-only --s3-no-check-bucket 2>/dev/null); then
+            echo -e "\n\033[31m[失败]\033[0m 连接 S3 失败，请检查配置和网络！"
+            [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+            return 1
+        fi
+        target_file=$(printf '%s\n' "$file_list" | grep -E '\.tar\.gz$|\.enc$' | sort -r | head -n 1)
         if [ -z "$target_file" ]; then
-            echo -e "\n\033[31m[失败]\033[0m 未在 S3 存储桶中找到任何备份文件或网络连接失败！"
-            read -n 1 -s -r -p "按任意键返回主菜单..."
-            return
+            echo -e "\n\033[31m[失败]\033[0m 未在 S3 存储桶中找到任何备份文件！"
+            [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+            return 1
         fi
     fi
 
     echo -e "\n准备恢复备份: \033[32m${target_file}\033[0m"
-    echo -e "\033[31m⚠️ 警告：恢复操作将停止面板服务，并覆盖当前的 /opt/nezha 及本脚本配置！\033[0m"
-    read -p "确定要继续吗？[y/N]: " confirm_restore
-    
-    if [[ "$confirm_restore" =~ ^[Yy]$ ]]; then
-        echo -e "\n1. 正在从 S3 下载备份文件 (最大重试 3 次，显示实时进度)..."
-        execute_with_retry 3 10 rclone copy "nezha_s3:${S3_BUCKET}/nezha_backups/${target_file}" /tmp/ -P --transfers 1 --buffer-size 0 --use-mmap --s3-no-check-bucket
-        
-        if [ $? -eq 0 ]; then
-            echo -e "\n2. 下载成功，正在停止哪吒面板服务..."
-            systemctl stop nezha-dashboard 2>/dev/null
-            
-            # 判断是否是加密备份
-            if [[ "$target_file" == *.enc ]]; then
-                if [ -z "$ENCRYPT_PASS" ]; then
-                    read -s -p "🔒 此备份已加密，请输入解密密码: " input_pass
-                    echo ""
-                else
-                    input_pass="$ENCRYPT_PASS"
-                    echo "🔒 检测到预设了加密密码，正在自动尝试解密..."
-                fi
-                echo "3. 正在解密并解压数据与配置文件..."
-                if ! openssl enc -d -aes-256-cbc -pbkdf2 -salt -k "$input_pass" -in "/tmp/${target_file}" | tar -xz -C /; then
-                    echo -e "\n\033[31m[错误]\033[0m 解密失败！密码错误或文件已损坏。"
-                    systemctl restart nezha-dashboard 2>/dev/null
-                    rm -f "/tmp/${target_file}"
+    echo -e "\033[31m⚠️ 警告：恢复将停止面板服务，并用备份覆盖当前的 ${NEZHA_DIR} 及本脚本配置！\033[0m"
+    echo "当前数据会先保留为同级目录下的 .pre-restore 副本，恢复失败自动回滚。"
+    local confirm_restore
+    read -r -p "确定要继续吗？[y/N]: " confirm_restore
+    if [[ ! "$confirm_restore" =~ ^[Yy]$ ]]; then
+        echo -e "\n已取消恢复操作。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 0
+    fi
+
+    mkdir -p "$BACKUP_LOCAL_DIR" 2>/dev/null
+    WORK_DIR=$(mktemp -d "${BACKUP_LOCAL_DIR}/.nezha_restore_tmp.XXXXXX") || return 1
+    chmod 700 "$WORK_DIR" 2>/dev/null
+
+    echo -e "\n1. 正在从 S3 下载备份文件 (最大重试 3 次)..."
+    local -a dl_opts=(--transfers 1 --buffer-size 0 --use-mmap --s3-no-check-bucket)
+    [ -t 0 ] && dl_opts+=(-P)
+    if ! execute_with_retry 3 10 rclone copy \
+            "nezha_s3:${S3_BUCKET}/nezha_backups/${target_file}" "${WORK_DIR}/" "${dl_opts[@]}"; then
+        echo -e "\n\033[31m[错误]\033[0m 下载备份文件失败，现有数据未受影响。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 1
+    fi
+    local downloaded="${WORK_DIR}/${target_file}"
+    if [ ! -s "$downloaded" ]; then
+        echo -e "\n\033[31m[错误]\033[0m 下载到的备份文件为空，现有数据未受影响。"
+        return 1
+    fi
+
+    # 解密到暂存区 (不在这里直接解压覆盖)
+    local archive_tgz="$downloaded"
+    if [[ "$target_file" == *.enc ]]; then
+        archive_tgz="${WORK_DIR}/archive.tar.gz"
+        local input_pass="$ENCRYPT_PASS"
+        if [ -z "$input_pass" ]; then
+            read -r -s -p "🔒 此备份已加密，请输入解密密码: " input_pass; echo ""
+        else
+            echo "🔒 检测到预设了加密密码，正在尝试解密..."
+        fi
+        if ! decrypt_archive "$downloaded" "$archive_tgz" "$input_pass"; then
+            if [ -n "$ENCRYPT_PASS" ] && [ -t 0 ]; then
+                echo -e "\033[33m[提示]\033[0m 预设密码解密失败，可能是旧备份用了不同密码。"
+                read -r -s -p "🔒 请手动输入这份备份的解密密码: " input_pass; echo ""
+                if ! decrypt_archive "$downloaded" "$archive_tgz" "$input_pass"; then
+                    echo -e "\n\033[31m[错误]\033[0m 解密失败！密码错误或文件已损坏，现有数据未受影响。"
                     read -n 1 -s -r -p "按任意键返回主菜单..."
-                    return
+                    return 1
                 fi
             else
-                echo "3. 正在解压并覆盖数据与配置文件..."
-                tar -xzf "/tmp/${target_file}" -C /
+                echo -e "\n\033[31m[错误]\033[0m 解密失败！密码错误或文件已损坏，现有数据未受影响。"
+                [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+                return 1
             fi
-            
-            echo "4. 正在还原系统与脚本运行配置..."
-            if [ -f "$CONFIG_FILE" ]; then
-                # 重新加载刚解压出的配置文件
-                source "$CONFIG_FILE"
-                
-                # 尝试根据原配置为新服务器注册自动备份 Cron 任务
-                SCRIPT_PATH=$(readlink -f "$0")
-                CRON_CMD="$SCRIPT_PATH cron > /dev/null 2>&1"
-                (crontab -l 2>/dev/null | grep -v "$SCRIPT_PATH"; echo "$CRON_RULE $CRON_CMD") | crontab -
-                echo "   ✅ 已成功迁移并挂载定时任务: $CRON_RULE"
-            fi
-            
-            echo "5. 正在重启面板服务..."
-            systemctl restart nezha-dashboard 2>/dev/null
-            
-            echo "6. 正在清理临时文件..."
-            rm -f "/tmp/${target_file}"
-            
-            echo -e "\n\033[32m[成功]\033[0m 数据及配置恢复完毕，哪吒面板已重新启动！"
-        else
-            echo -e "\n\033[31m[错误]\033[0m 下载备份文件失败，请检查网络或配置。"
-            rm -f "/tmp/${target_file}"
+        fi
+    fi
+
+    # 在暂存区验证备份包, 全部通过后才动现有数据
+    echo "2. 正在验证备份包内容..."
+    local nezha_rel="${NEZHA_DIR#/}"
+    local config_rel="${CONFIG_FILE#/}"
+    local db_rel="${nezha_rel}/dashboard/data/sqlite.db"
+    if ! validate_archive_entries "$archive_tgz" "$nezha_rel" "$config_rel"; then
+        echo -e "\033[31m[错误]\033[0m 备份包验证未通过，现有数据未受影响。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 1
+    fi
+    local has_config_entry=0
+    grep -qx "$config_rel" "${WORK_DIR}/restore_entries.txt" && has_config_entry=1
+    local verify_config_rel=""
+    [ "$has_config_entry" = "1" ] && verify_config_rel="$config_rel"
+    local verify_db_rel=""
+    grep -qx "$db_rel" "${WORK_DIR}/restore_entries.txt" && verify_db_rel="$db_rel"
+    if ! verify_archive "$archive_tgz" "$verify_db_rel" "$verify_config_rel"; then
+        echo -e "\033[31m[错误]\033[0m 备份包完整性验证失败 (文件损坏或数据库异常)，现有数据未受影响。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 1
+    fi
+
+    echo "3. 正在解压到暂存区..."
+    mkdir -p "${WORK_DIR}/extract"
+    if ! tar -xzf "$archive_tgz" -C "${WORK_DIR}/extract"; then
+        echo -e "\033[31m[错误]\033[0m 解压失败，现有数据未受影响。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 1
+    fi
+    if [ ! -d "${WORK_DIR}/extract/${nezha_rel}" ]; then
+        echo -e "\033[31m[错误]\033[0m 备份包中没有 ${NEZHA_DIR} 目录，现有数据未受影响。"
+        return 1
+    fi
+
+    # 识别部署方式并停面板
+    detect_deployment
+    echo "4. 部署方式: ${DEPLOY_TYPE}，正在停止面板服务..."
+    if [ "$DEPLOY_TYPE" = "none" ]; then
+        echo -e "\033[33m[警告]\033[0m 未识别到 Docker/systemd/OpenRC 部署，无法确认面板已停止。"
+        local confirm_no_stop
+        read -r -p "请先手动停止面板。已停止并继续恢复？[y/N]: " confirm_no_stop
+        if [[ ! "$confirm_no_stop" =~ ^[Yy]$ ]]; then
+            echo "已取消恢复，现有数据未受影响。"
+            return 0
+        fi
+    elif ! stop_panel; then
+        echo -e "\033[31m[错误]\033[0m 停止面板服务失败，已取消恢复，现有数据未受影响。"
+        start_panel >/dev/null 2>&1
+        return 1
+    fi
+
+    # 换目录: 当前数据保留为 .pre-restore 副本
+    local pre_restore_dir="${NEZHA_DIR}.pre-restore.$(date +%Y%m%d%H%M%S)"
+    [ -e "$pre_restore_dir" ] && pre_restore_dir="${pre_restore_dir}.$$"
+    echo "5. 正在保留当前数据到 ${pre_restore_dir} 并换入备份数据..."
+    if [ -d "$NEZHA_DIR" ]; then
+        if ! mv "$NEZHA_DIR" "$pre_restore_dir"; then
+            echo -e "\033[31m[错误]\033[0m 保留当前数据失败，已取消恢复。"
+            start_panel >/dev/null 2>&1
+            return 1
         fi
     else
-        echo -e "\n已取消恢复操作。"
+        mkdir -p "$pre_restore_dir"
     fi
-    echo ""
-    read -n 1 -s -r -p "按任意键返回主菜单..."
+    # 旧脚本配置也留一份在副本里, 回滚时用
+    [ -f "$CONFIG_FILE" ] && cp -a "$CONFIG_FILE" "${pre_restore_dir}/.nezha_backup_config.before" 2>/dev/null
+
+    if ! mv "${WORK_DIR}/extract/${nezha_rel}" "$NEZHA_DIR"; then
+        echo -e "\033[31m[错误]\033[0m 换入备份数据失败，正在回滚..."
+        mv "$pre_restore_dir" "$NEZHA_DIR" 2>/dev/null
+        start_panel >/dev/null 2>&1
+        return 1
+    fi
+    if [ "$has_config_entry" = "1" ] && [ -f "${WORK_DIR}/extract/${config_rel}" ]; then
+        mkdir -p "$(dirname "$CONFIG_FILE")" 2>/dev/null
+        cp -f "${WORK_DIR}/extract/${config_rel}" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE" 2>/dev/null
+    fi
+
+    # Docker 部署的 compose 文件可能随备份一起恢复, 重新识别一次
+    detect_deployment
+    echo "6. 正在启动面板服务并做健康检查..."
+    start_panel
+    if ! wait_panel_healthy; then
+        echo -e "\033[31m[错误]\033[0m 面板启动后健康检查未通过，正在回滚到恢复前数据..."
+        stop_panel >/dev/null 2>&1
+        local failed_dir="${NEZHA_DIR}.failed-restore.$(date +%Y%m%d%H%M%S)"
+        mv "$NEZHA_DIR" "$failed_dir" 2>/dev/null
+        mv "$pre_restore_dir" "$NEZHA_DIR" 2>/dev/null
+        if [ -f "${NEZHA_DIR}/.nezha_backup_config.before" ]; then
+            cp -f "${NEZHA_DIR}/.nezha_backup_config.before" "$CONFIG_FILE" 2>/dev/null
+            chmod 600 "$CONFIG_FILE" 2>/dev/null
+        fi
+        detect_deployment
+        start_panel
+        echo -e "\033[33m[提示]\033[0m 已回滚。恢复失败的数据保留在 ${failed_dir} 供排查。"
+        [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+        return 1
+    fi
+
+    # 重载恢复后的配置并重建定时任务
+    init_config
+    echo "7. 正在还原脚本定时任务..."
+    if [[ "$CRON_RULE" =~ ^[0-9*,/-]+(\ [0-9*,/-]+){4}$ ]]; then
+        local script_path
+        script_path=$(readlink -f "$0")
+        if (crontab -l 2>/dev/null | grep -v "$script_path"; echo "$CRON_RULE $script_path cron > /dev/null 2>&1") | crontab - 2>/dev/null; then
+            echo "   ✅ 已挂载定时任务: $CRON_RULE"
+        else
+            echo "   ⚠️ 定时任务挂载失败 (系统可能没有 crontab)，请在菜单中重新配置。"
+        fi
+    else
+        echo "   ⚠️ 恢复出的定时规则格式异常 (${CRON_RULE})，已跳过挂载，请在菜单中重新配置。"
+    fi
+    echo "   ⚠️ 提醒: S3 密钥 (rclone 配置) 不在备份包内，迁移到新服务器时请在菜单选 2 重新配置 S3，否则定时备份会失败。"
+
+    echo -e "\n\033[32m[成功]\033[0m 数据及配置恢复完毕，哪吒面板已重新启动！"
+    echo -e "恢复前的数据保留在: \033[33m${pre_restore_dir}\033[0m"
+    echo "确认面板一切正常后，可手动删除该目录释放空间。"
+    [ -t 0 ] && read -n 1 -s -r -p "按任意键返回主菜单..."
+    return 0
+}
+
+restore_backup() {
+    acquire_lock || return 1
+    trap 'cleanup_work_dir; release_lock' EXIT
+    _restore_impl "${1:-}"
+    local rc=$?
+    cleanup_work_dir
+    trap - EXIT
+    release_lock
+    return $rc
 }
 
 # 主菜单
@@ -692,10 +1289,12 @@ show_menu() {
     done
 }
 
-# 脚本入口点判断
-if [ "$1" == "cron" ]; then
-    init_config
-    run_backup "cron"
-else
-    show_menu
+# 脚本入口点判断: 被 source 时只加载函数, 直接执行时才运行
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    if [ "$1" == "cron" ]; then
+        run_backup "cron"
+        exit $?
+    else
+        show_menu
+    fi
 fi
