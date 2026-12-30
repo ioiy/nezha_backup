@@ -2,13 +2,13 @@
 
 # ==========================================
 # 哪吒面板 V2 自动备份与管理脚本
-# v1.5.1: P0 修复 + 无 sqlite3 命令时自动用 python3 生成快照
+# v1.5.2: P0 修复 + python3 快照兜底 + tar 文件变化警告不再误判失败
 # ==========================================
 
 # 强制本脚本运行环境为北京时间 (东八区)
 export TZ='Asia/Shanghai'
 
-CURRENT_VERSION="1.5.1"
+CURRENT_VERSION="1.5.2"
 CONFIG_FILE="${NEZHA_BACKUP_CONFIG:-/root/.nezha_backup_config}"
 NEZHA_DIR="${NEZHA_DIR:-/opt/nezha}"
 BACKUP_LOCAL_DIR="${NEZHA_BACKUP_LOCAL_DIR:-/root}"
@@ -422,23 +422,46 @@ _run_backup_impl() {
     if [ -n "$ENCRYPT_PASS" ]; then
         backup_file="${BACKUP_LOCAL_DIR}/nezha_backup_${date_str}.tar.gz.enc"
         [ "$run_mode" != "cron" ] && echo "开始打包并加密 ${NEZHA_DIR} 目录与脚本配置..."
-        if ! ( set -o pipefail
-               tar -czf - "${tar_args[@]}" 2>"${WORK_DIR}/tar.log" | \
-                   openssl enc -aes-256-cbc -pbkdf2 -iter "$OPENSSL_ITER" -salt \
-                       -pass fd:3 3<<<"$ENCRYPT_PASS" > "$backup_file" ); then
-            send_tg "FAIL" "打包并加密失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/tar.log" 2>/dev/null)"
-            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 打包并加密失败。"
+        # 分别拿到 tar 和 openssl 的退出码: tar=1 是"文件边读边变"的警告 (面板运行中很常见),
+        # 后面还有完整性验证兜底, 不算失败; tar>=2 或 openssl 失败才是真失败
+        ( tar -czf - "${tar_args[@]}" 2>"${WORK_DIR}/tar.log" | \
+              openssl enc -aes-256-cbc -pbkdf2 -iter "$OPENSSL_ITER" -salt \
+                  -pass fd:3 3<<<"$ENCRYPT_PASS" > "$backup_file"
+          printf '%s %s\n' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "${WORK_DIR}/pack_rc" )
+        local tar_rc=2 ssl_rc=1
+        read -r tar_rc ssl_rc < "${WORK_DIR}/pack_rc" 2>/dev/null
+        if [ "$ssl_rc" -ne 0 ] || [ "$tar_rc" -ge 2 ]; then
+            local diag
+            diag=$(tail -n 3 "${WORK_DIR}/tar.log" 2>/dev/null)
+            send_tg "FAIL" "打包并加密失败 (tar=${tar_rc}, openssl=${ssl_rc})，已终止备份。诊断信息: ${diag}"
+            if [ "$run_mode" != "cron" ]; then
+                echo -e "\033[31m[错误]\033[0m 打包并加密失败 (tar=${tar_rc}, openssl=${ssl_rc})。"
+                [ -n "$diag" ] && echo "$diag"
+            fi
             rm -f "$backup_file"
             return 1
+        fi
+        if [ "$tar_rc" -eq 1 ] && [ "$run_mode" != "cron" ]; then
+            echo -e "\033[33m[提示]\033[0m 打包时有文件正在变化 (面板运行中属正常)，将以完整性验证结果为准。"
         fi
     else
         backup_file="${BACKUP_LOCAL_DIR}/nezha_backup_${date_str}.tar.gz"
         [ "$run_mode" != "cron" ] && echo "开始打包 ${NEZHA_DIR} 目录与脚本配置..."
-        if ! tar -czf "$backup_file" "${tar_args[@]}" 2>"${WORK_DIR}/tar.log"; then
-            send_tg "FAIL" "打包目录失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/tar.log" 2>/dev/null)"
-            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 打包目录失败。"
+        tar -czf "$backup_file" "${tar_args[@]}" 2>"${WORK_DIR}/tar.log"
+        local tar_rc=$?
+        if [ "$tar_rc" -ge 2 ]; then
+            local diag
+            diag=$(tail -n 3 "${WORK_DIR}/tar.log" 2>/dev/null)
+            send_tg "FAIL" "打包目录失败 (tar=${tar_rc})，已终止备份。诊断信息: ${diag}"
+            if [ "$run_mode" != "cron" ]; then
+                echo -e "\033[31m[错误]\033[0m 打包目录失败 (tar=${tar_rc})。"
+                [ -n "$diag" ] && echo "$diag"
+            fi
             rm -f "$backup_file"
             return 1
+        fi
+        if [ "$tar_rc" -eq 1 ] && [ "$run_mode" != "cron" ]; then
+            echo -e "\033[33m[提示]\033[0m 打包时有文件正在变化 (面板运行中属正常)，将以完整性验证结果为准。"
         fi
     fi
     chmod 600 "$backup_file" 2>/dev/null
