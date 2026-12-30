@@ -2,13 +2,13 @@
 
 # ==========================================
 # 哪吒面板 V2 自动备份与管理脚本
-# v1.5.0: 修复假成功/恢复毁数据/误删/配置注入等 P0 问题
+# v1.5.1: P0 修复 + 无 sqlite3 命令时自动用 python3 生成快照
 # ==========================================
 
 # 强制本脚本运行环境为北京时间 (东八区)
 export TZ='Asia/Shanghai'
 
-CURRENT_VERSION="1.5.0"
+CURRENT_VERSION="1.5.1"
 CONFIG_FILE="${NEZHA_BACKUP_CONFIG:-/root/.nezha_backup_config}"
 NEZHA_DIR="${NEZHA_DIR:-/opt/nezha}"
 BACKUP_LOCAL_DIR="${NEZHA_BACKUP_LOCAL_DIR:-/root}"
@@ -182,6 +182,48 @@ send_tg() {
     return 0
 }
 
+
+# 数据库快照与完整性检查: 优先 sqlite3 命令, 没有时自动用 python3 自带的 sqlite3 模块
+# 这样最小化安装的服务器不用额外装包也能备份
+db_snapshot() {
+    local src="$1" dst="$2"
+    if command -v sqlite3 >/dev/null 2>&1 && sqlite3 --version >/dev/null 2>&1; then
+        sqlite3 "$src" ".backup '${dst}'"
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$src" "$dst" <<'PYEOF'
+import sqlite3, sys
+src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+dst.close(); src.close()
+PYEOF
+        return $?
+    fi
+    return 127
+}
+
+db_integrity_ok() {
+    local db_file="$1"
+    if command -v sqlite3 >/dev/null 2>&1 && sqlite3 --version >/dev/null 2>&1; then
+        [ "$(sqlite3 "$db_file" "PRAGMA integrity_check;" 2>&1)" = "ok" ]
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$db_file" <<'PYEOF'
+import sqlite3, sys
+con = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+rows = [r[0] for r in con.execute("PRAGMA integrity_check")]
+con.close()
+sys.exit(0 if rows == ["ok"] else 1)
+PYEOF
+        return $?
+    fi
+    return 127
+}
+
 # 解密备份文件: 先按新迭代次数尝试, 失败再按旧版默认迭代次数尝试 (兼容旧备份)
 decrypt_archive() {
     local in_file="$1" out_file="$2" pass="$3"
@@ -206,9 +248,7 @@ verify_archive() {
     if [ -n "$db_rel" ]; then
         grep -qx "$db_rel" "$entries_file" || return 1
         tar -xzf "$archive" -O "$db_rel" > "${WORK_DIR}/verify.db" 2>/dev/null || return 1
-        local check
-        check=$(sqlite3 "${WORK_DIR}/verify.db" "PRAGMA integrity_check;" 2>&1)
-        [ "$check" = "ok" ] || return 1
+        db_integrity_ok "${WORK_DIR}/verify.db" || return 1
     fi
     return 0
 }
@@ -344,22 +384,22 @@ _run_backup_impl() {
 
     # --- 数据库一致性快照: 用 SQLite 在线备份, 不直接复制运行中的库文件 ---
     if [ "$has_db" = "1" ]; then
-        if ! command -v sqlite3 >/dev/null 2>&1; then
-            send_tg "FAIL" "未安装 sqlite3，无法生成数据库一致性快照，已终止备份。请先安装 sqlite3。"
-            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 未安装 sqlite3，无法生成一致性快照，已终止备份。"
+        [ "$run_mode" != "cron" ] && echo "正在生成数据库一致性快照并校验..."
+        db_snapshot "$db_path" "${WORK_DIR}/sqlite.db" 2>"${WORK_DIR}/sqlite.log"
+        local snapshot_rc=$?
+        if [ "$snapshot_rc" -eq 127 ]; then
+            send_tg "FAIL" "服务器上既没有 sqlite3 命令也没有 python3，无法生成数据库一致性快照，已终止备份。请安装其中任意一个。"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 没有 sqlite3 也没有 python3，无法生成一致性快照。"
             return 1
         fi
-        [ "$run_mode" != "cron" ] && echo "正在生成数据库一致性快照并校验..."
-        if ! sqlite3 "$db_path" ".backup '${WORK_DIR}/sqlite.db'" 2>"${WORK_DIR}/sqlite.log"; then
+        if [ "$snapshot_rc" -ne 0 ]; then
             send_tg "FAIL" "数据库快照生成失败，已终止备份。诊断信息: $(tail -n 1 "${WORK_DIR}/sqlite.log" 2>/dev/null)"
             [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库快照生成失败。"
             return 1
         fi
-        local db_check
-        db_check=$(sqlite3 "${WORK_DIR}/sqlite.db" "PRAGMA integrity_check;" 2>&1)
-        if [ "$db_check" != "ok" ]; then
-            send_tg "FAIL" "数据库完整性预检失败！数据可能已损坏，已终止备份以防覆盖云端正常存档。诊断信息: $db_check"
-            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库完整性校验未通过: $db_check"
+        if ! db_integrity_ok "${WORK_DIR}/sqlite.db"; then
+            send_tg "FAIL" "数据库完整性预检失败！数据可能已损坏，已终止备份以防覆盖云端正常存档。"
+            [ "$run_mode" != "cron" ] && echo -e "\033[31m[错误]\033[0m 数据库完整性校验未通过。"
             return 1
         fi
     fi
